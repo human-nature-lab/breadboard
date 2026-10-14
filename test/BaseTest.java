@@ -18,7 +18,7 @@ import static play.test.Helpers.*;
  *
  * <h3>One application for the whole suite</h3>
  * Starting a Play {@code FakeApplication} (boot the runtime, init Ebean, apply all
- * 30 evolutions) costs seconds; doing it per {@code @Test} method multiplied that
+ * 31 evolutions) costs seconds; doing it per {@code @Test} method multiplied that
  * across ~100 tests. Instead we start <b>one</b> application lazily (the first
  * subclass {@code @BeforeClass} wins; the rest short-circuit) and never stop it —
  * the JVM reclaims it at exit.
@@ -53,7 +53,7 @@ public class BaseTest {
         config.put("breadboard.clientUpdateRate", "0");
         config.put("breadboard.rootUrl", "http://localhost:9000");
         config.put("breadboard.wsUrl", "ws://localhost:9000/connect");
-        // Auto-apply all evolutions (1.sql through 30.sql) to create the full schema.
+        // Auto-apply all evolutions (1.sql through 31.sql) to create the full schema.
         // Evolutions now describe the schema completely (file_mode lives in 30.sql,
         // experiment_instances.version in 5.sql), so no manual schema patches are needed.
         config.put("applyEvolutions.default", "true");

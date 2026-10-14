@@ -76,9 +76,6 @@ public class ExperimentController extends Controller {
     }
 
     experiment.name = newExperimentName;
-    if (user.defaultLanguage != null && copyExperiment == null) {
-      experiment.languages.add(user.defaultLanguage);
-    }
     experiment.fileMode = false;
     experiment.save();
 
@@ -962,7 +959,9 @@ public class ExperimentController extends Controller {
     experiment.setClientHtml(Experiment.defaultClientHTML());
     experiment.setClientGraph(Experiment.defaultClientGraph());
     // Add the user's default language
-    experiment.languages.add(user.defaultLanguage);
+    if (user.defaultLanguage != null) {
+      experiment.languages.add(user.defaultLanguage);
+    }
     return experiment;
   }
 }

@@ -162,6 +162,10 @@ public class ControllerTest extends BaseTest {
                 .withSession("uid", user.uid)
         );
         assertEquals("Create experiment should return 200", OK, status(result));
+
+        JsonNode json = Json.parse(contentAsString(result));
+        Experiment created = Experiment.findById(json.get("id").asLong());
+        assertEquals("New experiment should get the default language exactly once", 1, created.languages.size());
     }
 
     @Test
