@@ -2,7 +2,7 @@ import { http } from './http'
 import { Mutex } from 'async-mutex'
 import { Emitter } from 'goodish'
 import { BreadboardConfig, BreadboardMessages, Loadable, SimpleMap } from './breadboard.types'
-import { Socket } from './socket'
+import { Socket, SocketState } from './socket'
 
 const MAKE_CHOICE = 'MakeChoice'
 const CUSTOM_EVENT = 'CustomEvent'
@@ -11,6 +11,12 @@ const CUSTOM_EVENT = 'CustomEvent'
 // a custom event that the group's own handler listens for. Must stay in sync with
 // Games.SUBMIT_EVENT in groovy/groups.groovy.
 const GROUP_CHOICE_EVENT = 'group-action-submit'
+// Liveness ping so the server can tell a live-but-idle participant from one whose browser has gone
+// away without closing the socket (sleep, lost network). Handled in ScriptBoard.addClient and
+// tracked by groovy/presence.groovy. Background tabs may throttle this to ~once a minute; the
+// server's timeout allows for that.
+const HEARTBEAT = 'Heartbeat'
+export const HEARTBEAT_INTERVAL_MS = 10 * 1000
 
 export class BreadboardClass extends Emitter implements BreadboardMessages {
 
@@ -18,6 +24,7 @@ export class BreadboardClass extends Emitter implements BreadboardMessages {
   private config!: BreadboardConfig | null
   private socketMutex = new Mutex()
   private configMutex = new Mutex()
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null
 
   /**
    * Load the client config.
@@ -56,6 +63,7 @@ export class BreadboardClass extends Emitter implements BreadboardMessages {
         this.socket.on(event, (...args: any) => this.emit(event, ...args))
       }
       this.attachParser()
+      this.startHeartbeat()
       this.socket.connect()
     } finally {
       release()
@@ -68,9 +76,33 @@ export class BreadboardClass extends Emitter implements BreadboardMessages {
    */
   disconnect () {
     this.config = null
+    this.stopHeartbeat()
     if (!this.socket) return
     this.socket.close()
     this.removeListeners()
+  }
+
+  /**
+   * Send a heartbeat every HEARTBEAT_INTERVAL_MS, and one immediately whenever the socket (re)opens.
+   * Heartbeats are only sent while the socket is open: they are never queued, since a burst of
+   * stale heartbeats on reconnect would carry no information.
+   */
+  private startHeartbeat () {
+    this.stopHeartbeat()
+    const beat = () => {
+      if (this.socket && this.socket.state === SocketState.OPEN) {
+        this.sendType(HEARTBEAT)
+      }
+    }
+    this.socket.on('open', beat)
+    this.heartbeatTimer = setInterval(beat, HEARTBEAT_INTERVAL_MS)
+  }
+
+  private stopHeartbeat () {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
   }
 
   /**

@@ -38,9 +38,12 @@ class WaitingRoomReadyUp {
         def notReadyPlayers
         synchronized (this) {
           this.isRunning = false
-          readyPlayers = this.players.findAll { it._system.waitingRoom.isReady }
-          notReadyPlayers = this.players.findAll { !it._system.waitingRoom.isReady }
-          this.players.each {
+          // Players removed from the room mid-round (removePlayer clears _system.waitingRoom)
+          // are in neither list.
+          def stillWaiting = this.players.findAll { it._system.waitingRoom != null }
+          readyPlayers = stillWaiting.findAll { it._system.waitingRoom.isReady }
+          notReadyPlayers = stillWaiting.findAll { !it._system.waitingRoom.isReady }
+          stillWaiting.each {
             it._system.waitingRoom.isReady = false
             it.off("waiting-room:ready")
             // Clear the public ready-up state; selected players are overridden when their
@@ -125,6 +128,18 @@ class WaitingRoom extends BreadboardBase {
   private Closure _readyUpFailureCb
   private AtomicBoolean isLoopRunning = new AtomicBoolean(false)
   private boolean _started = false
+  // Presence tracker (presence.groovy) used to tell who has actually left. Defaults to the engine's
+  // tracker; setPresence() overrides it (null disables presence checks entirely).
+  def _presence = PlayerPresence.current
+  // A player away (socket closed / heartbeat lost) this long is removed from the room. Shorter
+  // absences -- e.g. a page refresh -- only exclude them from counts and ready-up while they last.
+  int leaveGraceSeconds = 20
+  // Put a removed-for-leaving player back in the room automatically if they come back. Turn off if
+  // your onPlayerLeft callback drops them from the study.
+  boolean readmitReturningPlayers = true
+  private Closure _playerLeftCb = null
+  // Players removed for leaving, by id, kept so they can be readmitted on return. Guarded by mutex.
+  private Map<String, Vertex> _leftPlayers = new HashMap<String, Vertex>()
   // The single recruitment controller (recruitment.groovy), injected via setRecruitment(). Left
   // null when the lobby is used without recruitment (e.g. unit tests); every call below is guarded.
   // Untyped on purpose: RecruitmentController is defined in recruitment.groovy, which loads AFTER
@@ -149,6 +164,28 @@ class WaitingRoom extends BreadboardBase {
     this.withLock {
       this._recruitment = rc
     }
+  }
+
+  public setPresence(p) {
+    this.withLock {
+      this._presence = p
+    }
+  }
+
+  // Called (outside the lock) with the player vertex when a player is removed for having left.
+  public onPlayerLeft(Closure c) {
+    this.withLock {
+      this._playerLeftCb = c
+    }
+  }
+
+  private boolean _isPresent(player) {
+    return this._presence == null || this._presence.isPresent(player.id.toString())
+  }
+
+  // Waiting players who are currently connected. Callers must hold mutex.
+  private List<Vertex> _presentWaitingPlayers() {
+    return this.waitingPlayers.findAll { this._isPresent(it) }
   }
 
   private withLock(Closure c) {
@@ -279,6 +316,7 @@ class WaitingRoom extends BreadboardBase {
     }
 
     try {
+      this.checkPresence()
       this.checkForReadyGroups()
       this.updatePlayerInfo()
       this.startPendingGroups()
@@ -294,7 +332,7 @@ class WaitingRoom extends BreadboardBase {
   private updatePlayerInfo() {
     // Update counters for players
     this.withLock {
-      float progress = this.waitingPlayers.size() / this.minPlayers
+      float progress = this._presentWaitingPlayers().size() / this.minPlayers
       if (progress > 1) {
         progress = 1.0
       }
@@ -330,13 +368,16 @@ class WaitingRoom extends BreadboardBase {
       }
       def now = System.currentTimeMillis()
       def isTimeToStart = now - this.foundGroupAt > (this.readyStartDelaySeconds * 1000)
-      def hasEnoughPlayers = this.waitingPlayers.size() >= this.minPlayers
+      // Only connected players count and are asked to ready up: someone who has closed the tab
+      // can't press Ready, and including them would fail the round for everyone else.
+      def present = this._presentWaitingPlayers()
+      def hasEnoughPlayers = present.size() >= this.minPlayers
       if (this.foundGroup && isTimeToStart && hasEnoughPlayers) {
          // Start the ready step
         this.log("starting ready step")
         this._cancelFoundGroupTimer()   // countdown is over; ready-up shows its own timer
         this.readyUpRunning = true
-        this.readyUp = new WaitingRoomReadyUp(new ArrayList(this.waitingPlayers), this.readyUpSeconds)
+        this.readyUp = new WaitingRoomReadyUp(new ArrayList(present), this.readyUpSeconds)
         this.readyUp.run(this.handleReadyUpResult)
       } else if (isTimeToStart) {
         this.log("failed to start group")
@@ -459,6 +500,50 @@ class WaitingRoom extends BreadboardBase {
     this._startGroupTimers.add(timer)
   }
 
+  // Remove waiting players who have been away longer than leaveGraceSeconds, and readmit removed
+  // players who have come back. Skipped while a ready-up round is running: that round's result
+  // handler still reads every participant's waiting-room state, so nobody is removed mid-round
+  // (an away player simply fails to ready up and is pruned on the next tick after the round).
+  private checkPresence() {
+    def left = []
+    def returned = []
+    this.withLock {
+      if (this._presence == null) return
+      if (this.readyUp != null) return
+      long graceMs = this.leaveGraceSeconds * 1000L
+      for (def player in new ArrayList(this.waitingPlayers)) {
+        def wr = player._system.waitingRoom
+        if (wr != null && wr.state != "waiting-room") continue   // e.g. reserved for a starting group
+        long away = this._presence.awayMillis(player.id.toString())
+        if (away > graceMs) {
+          this.log("player $player.id has been away for ${away}ms, removing from waiting room")
+          this._removePlayer(player)
+          this._leftPlayers.put(player.id.toString(), player)
+          if (this._recruitment != null) this._recruitment.clientPending(player.id.toString())
+          left.add(player)
+        }
+      }
+      if (this.readmitReturningPlayers) {
+        for (def entry in new ArrayList(this._leftPlayers.entrySet())) {
+          if (this._presence.isPresent(entry.key)) {
+            this._leftPlayers.remove(entry.key)
+            returned.add(entry.value)
+          }
+        }
+      }
+    }
+    if (left.size() > 0) {
+      this.addEvent("waiting_room.players_left", [players: left.collect { it.id }])
+    }
+    for (def player in left) {
+      if (this._playerLeftCb != null) this._playerLeftCb(player)
+    }
+    for (def player in returned) {
+      this.log("player $player.id came back, readmitting to waiting room")
+      this.addPlayers(player)
+    }
+  }
+
   // Cancel and clear the "found group" countdown timer if one is running. Callers must hold mutex.
   private _cancelFoundGroupTimer() {
     if (this._foundGroupTimer) {
@@ -470,7 +555,7 @@ class WaitingRoom extends BreadboardBase {
   private checkForReadyGroups() {
     this.withLock {
       // Create groups of players
-      if (this.waitingPlayers.size() < this.minPlayers) {
+      if (this._presentWaitingPlayers().size() < this.minPlayers) {
         return
       }
       if (!this.foundGroup && !this.readyUpRunning) {

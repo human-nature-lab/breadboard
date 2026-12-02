@@ -16,6 +16,7 @@ import org.codehaus.groovy.control.CompilationFailedException;
 import play.Logger;
 import play.Play;
 import play.libs.F.Callback;
+import play.libs.F.Callback0;
 import play.libs.Json;
 import play.mvc.WebSocket;
 
@@ -52,8 +53,50 @@ public class ScriptBoard extends UntypedActor {
 
   private static Random rand = new Random();
   // ConcurrentHashMap: the keepalive scheduler thread iterates this map
-  // while the actor thread adds/removes clients.
-  private static Map<String, Client> clients = new ConcurrentHashMap<>();
+  // while the actor thread adds/removes clients. volatile: init() swaps in a
+  // fresh map on reload, and the scheduler thread must see the new one.
+  private static volatile Map<String, Client> clients = new ConcurrentHashMap<>();
+
+  // Presence events emitted to the groovy scripts (see groovy/presence.groovy).
+  static final String CLIENT_CONNECTED_EVENT = "__client-connected";
+  static final String CLIENT_DISCONNECTED_EVENT = "__client-disconnected";
+  static final String CLIENT_HEARTBEAT_EVENT = "__client-heartbeat";
+
+  static final String HEARTBEAT_ACTION = "Heartbeat";
+
+  static void emitPresence(String eventName, String clientId) {
+    Map<String, Object> data = new HashMap<>();
+    data.put("clientId", clientId);
+    eventBus.emit(eventName, data);
+  }
+
+  /** The script event bus. Package-private so tests can listen for presence events. */
+  static EventBus<Map> scriptEvents() {
+    return eventBus;
+  }
+
+  /**
+   * Report this socket's close to the scripts (tab closed, navigated away, network lost, or a
+   * refresh -- consumers apply their own grace period). On a reconnect the old socket's close can
+   * arrive after the new socket is installed on the client; only report the close if this socket
+   * is still the client's current one.
+   */
+  static void watchClientClose(final Client client, final WebSocket.In<JsonNode> in, final String clientId) {
+    in.onClose(new Callback0() {
+      public void invoke() {
+        if (client.in == in) {
+          emitPresence(CLIENT_DISCONNECTED_EVENT, clientId);
+        }
+      }
+    });
+  }
+
+  /** Handle a client heartbeat message. Returns false if {@code action} isn't a heartbeat. */
+  static boolean handleHeartbeat(String action, String clientId) {
+    if (!HEARTBEAT_ACTION.equals(action)) return false;
+    emitPresence(CLIENT_HEARTBEAT_EVENT, clientId);
+    return true;
+  }
 
   // One shared keepalive tick for every player socket. Proxies in front of
   // Breadboard commonly kill a WebSocket after 60s without server-to-client
@@ -371,6 +414,8 @@ public class ScriptBoard extends UntypedActor {
         client.setOut(out);
       }
 
+      watchClientClose(client, in, clientId);
+
       in.onMessage(new Callback<JsonNode>() {
         public void invoke(JsonNode event) {
           try {
@@ -378,7 +423,9 @@ public class ScriptBoard extends UntypedActor {
             // TODO: is event.toString() the correct method here?
             Map<String, Object> jsonInput = mapper.readValue(event.toString(), Map.class);
             String action = jsonInput.get("action").toString();
-            if (action.equals("LogIn")) {
+            if (handleHeartbeat(action, clientId)) {
+              // presence only; nothing else to do
+            } else if (action.equals("LogIn")) {
               String clientId = jsonInput.get("clientId").toString();
               String referer = jsonInput.get("referer").toString();
               String connection = jsonInput.get("connection").toString();
@@ -439,6 +486,8 @@ public class ScriptBoard extends UntypedActor {
           }
         }
       }
+
+      emitPresence(CLIENT_CONNECTED_EVENT, clientId);
 
       // Update the client's state
       ObjectNode jsonOutput = Json.newObject();

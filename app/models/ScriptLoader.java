@@ -55,6 +55,9 @@ public final class ScriptLoader {
    *   <li>{@code graph}   &mdash; {@code g = new BreadboardGraph(...)}</li>
    *   <li>{@code actions} &mdash; {@code a = new PlayerActions(...)} (constructs a {@code BBTimer})</li>
    *   <li>{@code step, events, chat, form, ready} &mdash; remaining core DSL</li>
+   *   <li>{@code presence} &mdash; {@code PlayerPresence} (socket connect/disconnect + heartbeat
+   *       tracking). Registers listeners on {@code events}, so it loads after it, and before
+   *       {@code waiting_room}, which references the class.</li>
    *   <li>{@code groups} &mdash; group steps/actions; loaded after {@code events} has installed
    *       {@code Vertex.on}. Listed here (rather than auto-discovered) so a load failure is
    *       fatal instead of silently skipped. Gated by the experimental flag
@@ -87,6 +90,7 @@ public final class ScriptLoader {
       "step.groovy",
       // "test.groovy",
       "events.groovy",
+      "presence.groovy",
       "chat.groovy",
       "form.groovy",
       "ready.groovy",

@@ -285,3 +285,107 @@ test("WaitingRoom recruitment pass-throughs are no-ops when no controller is inj
   wr.groupCompleted("game-z")
   assert wr._recruitment == null
 }
+
+// --- WaitingRoom: players who leave (presence.groovy) ------------------------------------------
+// Each test injects its own PlayerPresence so presence state can't leak between tests.
+
+test("a disconnected player doesn't count toward minPlayers") {
+  def pres = new PlayerPresence()
+  def wr = new WaitingRoom(2, 3)
+  wr.setPresence(pres)
+  def a = g.addPlayer('lv-cnt-a')
+  def b = g.addPlayer('lv-cnt-b')
+  wr.addPlayers(a, b)
+  pres.markDisconnected('lv-cnt-b')
+
+  wr.checkForReadyGroups()
+  assert wr.foundGroup == false          // only one connected player: no group countdown starts
+
+  pres.markConnected('lv-cnt-b')
+  wr.checkForReadyGroups()
+  assert wr.foundGroup == true
+  wr.stop()
+}
+
+test("a player away past the grace period is removed, reported, and readmitted when they return") {
+  def pres = new PlayerPresence()
+  def wr = new WaitingRoom(2, 3)
+  wr.setPresence(pres)
+  wr.leaveGraceSeconds = 0
+  def left = []
+  wr.onPlayerLeft({ p -> left << p.id })
+  def a = g.addPlayer('lv-rm-a')
+  def b = g.addPlayer('lv-rm-b')
+  wr.addPlayers(a, b)
+
+  pres.markDisconnected('lv-rm-b')
+  Thread.sleep(20)                       // away must exceed the (zero) grace period
+  wr.checkPresence()
+  assert left == ['lv-rm-b']
+  assert wr.waitingPlayers*.id == ['lv-rm-a']
+  assert b._system.waitingRoom == null
+
+  pres.markConnected('lv-rm-b')
+  wr.checkPresence()
+  assert wr.waitingPlayers*.id as Set == ['lv-rm-a', 'lv-rm-b'] as Set
+  assert b._system.waitingRoom.state == 'waiting-room'
+  assert b._system.waitingRoom.readyUpFailures == 0
+}
+
+test("a briefly disconnected player (e.g. a refresh) stays in the room") {
+  def pres = new PlayerPresence()
+  def wr = new WaitingRoom(2, 3)
+  wr.setPresence(pres)
+  wr.leaveGraceSeconds = 60
+  def a = g.addPlayer('lv-rf-a')
+  wr.addPlayers(a)
+  pres.markDisconnected('lv-rf-a')
+  wr.checkPresence()
+  pres.markConnected('lv-rf-a')
+  wr.checkPresence()
+  assert wr.waitingPlayers*.id == ['lv-rf-a']
+}
+
+test("readmitReturningPlayers = false leaves a returning player out") {
+  def pres = new PlayerPresence()
+  def wr = new WaitingRoom(2, 3)
+  wr.setPresence(pres)
+  wr.leaveGraceSeconds = 0
+  wr.readmitReturningPlayers = false
+  def a = g.addPlayer('lv-nr-a')
+  wr.addPlayers(a)
+  pres.markDisconnected('lv-nr-a')
+  Thread.sleep(20)
+  wr.checkPresence()
+  pres.markConnected('lv-nr-a')
+  wr.checkPresence()
+  assert wr.waitingPlayers.isEmpty()
+}
+
+test.async("a disconnected player is left out of ready-up, so the connected players still form a group", 12000) { done ->
+  def pres = new PlayerPresence()
+  def wr = new WaitingRoom(2, 3)
+  wr.setPresence(pres)
+  wr.leaveGraceSeconds = 600           // within grace the whole time: excluded, not removed
+  wr.readyStartDelaySeconds = 1
+  wr.readyUpSeconds = 1
+  wr.groupStartDelaySeconds = 1
+
+  def a = g.addPlayer('lv-ru-a')
+  def b = g.addPlayer('lv-ru-b')
+  def c = g.addPlayer('lv-ru-c')
+  pres.markDisconnected('lv-ru-c')
+
+  wr.onGroupReady({ players, groupId ->
+    done {
+      assert players*.id as Set == ['lv-ru-a', 'lv-ru-b'] as Set
+      // c was never asked to ready up, so it took no strike and is still waiting.
+      assert wr.waitingPlayers*.id == ['lv-ru-c']
+      assert c._system.waitingRoom.readyUpFailures == 0
+    }
+  })
+  wr.onReadyUpFailure({ p -> })
+  wr.start()
+  wr.addPlayers(a, b, c)
+  autoReadyUp([a, b])
+}

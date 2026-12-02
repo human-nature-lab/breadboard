@@ -6,6 +6,7 @@ import {
   requestNotificationPermission,
   useNotificationPermission,
 } from '../lib/notify'
+import { useWaitingRoomSounds } from '../composables/useWaitingRoomSounds'
 
 const props = defineProps<{
   player: PlayerData
@@ -15,6 +16,8 @@ const props = defineProps<{
 const waitingRoom = computed(() => {
   return props.player._system.waitingRoom
 })
+
+useWaitingRoomSounds(waitingRoom)
 
 const sentReadyUp = ref(false)
 watch(
